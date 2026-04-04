@@ -1,0 +1,3 @@
+shazamio==0.4.0
+supabase==2.15.0
+APScheduler==3.10.4
