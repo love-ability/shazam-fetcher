@@ -13,6 +13,7 @@ Deploy to Railway or Render as a background worker (see README).
 """
 
 import asyncio
+import json
 import os
 import re
 import sys
@@ -98,6 +99,18 @@ HISTORY = "shazam_chart_history"   # every capture is added here; nothing is eve
 CLIMB_WINDOW_H = (20, 72)          # compare with the newest capture this many hours old (chosen)
 
 
+def kept_today(tracks: list[dict]) -> bool:
+    """True when the newest capture of this chart is from the same UTC day and holds the same songs in the same places. A second run then adds nothing."""
+    day = tracks[0]["captured_at"][:10]
+    q = lambda: supabase.table(HISTORY).select("artist_name,track_title,chart_position,captured_at").eq("chart", "top").eq("country_code", tracks[0]["country_code"])
+    last = q().gte("captured_at", day).order("captured_at", desc=True).limit(1).execute().data
+    if not last:
+        return False
+    old = q().eq("captured_at", last[0]["captured_at"]).limit(CHART_LIMIT).execute().data
+    row = lambda t: (t["chart_position"], t["artist_name"], t["track_title"])
+    return sorted(map(row, old)) == sorted(map(row, tracks))
+
+
 def save_history(tracks: list[dict], chart: str) -> bool:
     """Add this capture to the history first. If that fails, the page's tables are still refreshed and the log says history was missed."""
     try:
@@ -148,7 +161,7 @@ def earlier_capture(country_code: str, captured_at: str) -> list[dict]:
 
 async def fetch_country(shazam: Shazam, country_code: str) -> dict:
     """One chart, fetched once: history, then the top table, then the climbers table. Never raises; says what happened."""
-    out = {"country": country_code, "tracks": 0, "history": False, "climbers": None, "error": None}
+    out = {"country": country_code, "tracks": 0, "history": False, "climbers": None, "same_as_earlier_today": False, "error": None}
     try:
         raw = await (shazam.top_world_tracks(limit=CHART_LIMIT) if country_code == "global"
                      else shazam.top_country_tracks(country_code=country_code, limit=CHART_LIMIT))
@@ -156,7 +169,11 @@ async def fetch_country(shazam: Shazam, country_code: str) -> dict:
         if not tracks:
             out["error"] = "no tracks returned; the previous chart was kept"
             return out
-        out["history"] = save_history(tracks, "top")
+        try:
+            out["same_as_earlier_today"] = kept_today(tracks)
+        except Exception as e:
+            log.error(f"  could not compare {country_code} with earlier today: {e}")
+        out["history"] = out["same_as_earlier_today"] or save_history(tracks, "top")
         replace_latest("shazam_charts", tracks)
         out["tracks"] = len(tracks)
         if out["history"]:
@@ -177,7 +194,13 @@ async def run_full_fetch():
     log.info(f"Starting Shazam fetch, {datetime.now(timezone.utc).isoformat()}")
     results = []
     async with Shazam() as shazam:
-        for code in ["global", *await published(shazam)]:
+        wanted = ["global", *await published(shazam)]
+        try:
+            gone = sorted(collected_before() - set(wanted))
+        except Exception as e:
+            gone = None
+            log.error(f"could not look up which countries we had before: {e}")
+        for code in wanted:
             r = await fetch_country(shazam, code)
             results.append(r)
             (log.error if r["error"] else log.info)(f"  {code}: {r}")
@@ -189,7 +212,37 @@ async def run_full_fetch():
         log.error(f"FAILED CHARTS: {failed}")
     if no_history:
         log.error(f"HISTORY MISSED FOR: {no_history}")
+    if gone:
+        log.error(f"COUNTRIES WE USED TO GET AND SHAZAM NO LONGER LISTS: {gone}")
+    write_receipt(receipt(wanted, results, gone))
     return results
+
+
+def collected_before() -> set[str]:
+    """Every chart on the page's table now: the countries an earlier run saved."""
+    out, step = set(), 1000
+    for i in range(0, 200):
+        rows = supabase.table("shazam_charts").select("country_code").eq("chart_position", 1).range(i * step, (i + 1) * step - 1).execute().data
+        out |= {r["country_code"] for r in rows}
+        if len(rows) < step:
+            return out
+    return out
+
+
+def receipt(wanted: list[str], results: list[dict], gone) -> dict:
+    """What was asked for and what came. The three counts always add up to the number asked for."""
+    bad = {r["country"]: r["error"] for r in results if r["error"]}
+    return {"at": datetime.now(timezone.utc).isoformat(), "charts_expected": len(wanted), "charts_saved": len(results) - len(bad), "charts_failed": bad, "charts_not_reached": sorted(set(wanted) - {r["country"] for r in results}),
+            "songs": sum(r["tracks"] for r in results), "short_charts": {r["country"]: r["tracks"] for r in results if 0 < r["tracks"] < CHART_LIMIT}, "history_missed": [r["country"] for r in results if r["tracks"] and not r["history"]],
+            "same_as_earlier_today": sum(bool(r.get("same_as_earlier_today")) for r in results), "countries_no_longer_listed": gone}
+
+
+def write_receipt(r: dict) -> None:
+    """Counts and country codes only: no songs and no keys, because this repository is public."""
+    log.info(f"RECEIPT {json.dumps(r)}")
+    if os.environ.get("RECEIPT"):
+        with open(os.environ["RECEIPT"], "w") as f:
+            json.dump(r, f, indent=1)
 
 
 async def main():

@@ -15,6 +15,7 @@ class Q:
     def gte(s, k, v): s.f.append(lambda r: r[k] >= v); return s
     def order(s, k, desc=False): s.o = (k, desc); return s
     def limit(s, n): s.n = n; return s
+    def range(s, a, b): s.r0 = (a, b); return s
     def execute(s):
         T = s.db.tables.setdefault(s.t, [])
         if s.op == "insert":
@@ -24,6 +25,7 @@ class Q:
         hit = [r for r in T if all(f(r) for f in s.f)]
         if s.op == "delete": s.db.tables[s.t] = [r for r in T if r not in hit]
         if s.o: hit.sort(key=lambda r: r[s.o[0]], reverse=s.o[1])
+        if hasattr(s, "r0"): hit = hit[s.r0[0]: s.r0[1] + 1]
         return types.SimpleNamespace(data=hit[: s.n] if s.n else hit)
 
 
@@ -71,6 +73,47 @@ class T(unittest.TestCase):
         s.assertEqual([(t["chart_position"], t["artist_name"], t["track_title"]) for t in db.tables[F.HISTORY]],
                       [(148, "KISS OF LIFE", "Greedy"), (149, "DONGHYEON", "Don’t Be Afraid (From \"GIFT, Pt. 3\")"), (150, 'The "Q" Band', 'Say "Hi"')])
         n = len(db.tables[F.HISTORY]); s.assertTrue(asyncio.run(F.fetch_country(s.shazam(Odd(["nonsense"] * 6)), "US"))["error"]); s.assertEqual(len(db.tables[F.HISTORY]), n)
+    # The layout below is copied from the real files of 27 December 2026: byte order mark, an empty line, a dated caption in quotes, the header without quotes, names always in quotes. The songs are invented.
+    REAL = '\ufeff\n"Sunday, 27 December 2026 [performance over the past 7 days]"\nRank,Artist,Title\n'
+    def file(s, rows, code="US", end="\n"):
+        class W(Wire):
+            async def request(w, method, url, **k): return {"countries": [{"id": code, "urlName": "x", "cities": []}]}
+            async def request_text(w, url, **k): return s.REAL + end.join(rows) + end
+        return s.shazam(W([]))
+    def full(s, n=200, odd=()): return [odd[i] if i in odd else f'{i + 1},"Artist {i}","Title {i}"' for i in range(n)]
+    def test_real_layout_whole_chart(s):
+        r = asyncio.run(F.fetch_country(s.file(s.full()), "US")); s.assertEqual((r["tracks"], r["history"], r["error"]), (200, True, None))
+        r = asyncio.run(F.fetch_country(s.file(s.full(), end="\r\n"), "US")); s.assertEqual((r["tracks"], r["error"]), (200, None))
+    def test_one_bad_line_costs_one_song(s):
+        r = asyncio.run(F.fetch_country(s.file(s.full(odd={3: "4,no quotes,at all", 9: '10,"A","B","C"'})), "US")); s.assertEqual(r["tracks"], 198)
+        s.assertEqual(sorted({t["chart_position"] for t in db.tables[F.HISTORY]} ^ set(range(1, 201))), [4, 10])
+    def test_a_different_layout_is_refused_and_the_old_chart_stays(s):
+        asyncio.run(F.fetch_country(s.file(s.full()), "US"))
+        for bad in ("<html>sign in</html>", "", '{"tracks":[]}', "Rank,Artist,Title,Plays\n1,\"a\",\"b\",5\n"):
+            class W(Wire):
+                async def request_text(w, url, **k): return bad
+            r = asyncio.run(F.fetch_country(s.shazam(W([])), "US")); s.assertTrue(r["error"], bad)
+        s.assertEqual(len(db.tables["shazam_charts"]), 200); s.assertEqual(len(db.tables[F.HISTORY]), 200)
+    def test_a_second_run_the_same_day_adds_nothing(s):
+        for _ in range(3): r = asyncio.run(F.fetch_country(s.file(s.full()), "US"))
+        s.assertTrue(r["same_as_earlier_today"] and r["history"]); s.assertEqual((len(db.tables[F.HISTORY]), len(db.tables["shazam_charts"])), (200, 200))
+        asyncio.run(F.fetch_country(s.file(s.full(odd={0: '1,"New","Song"'})), "US")); s.assertEqual(len(db.tables[F.HISTORY]), 400)
+        s.age(1); asyncio.run(F.fetch_country(s.file(s.full(odd={0: '1,"New","Song"'})), "US")); s.assertEqual(len(db.tables[F.HISTORY]), 600)
+    def test_history_is_never_deleted_from(s):
+        for d in range(5): asyncio.run(F.fetch_country(s.file(s.full()), "US")); s.age(1)
+        s.assertEqual(len({t["captured_at"] for t in db.tables[F.HISTORY]}), 5); s.assertNotIn('table(HISTORY).delete', open(F.__file__).read())
+    def test_receipt_adds_up_and_names_what_is_missing(s):
+        ok = {"error": None, "tracks": 200, "history": True}; R = F.receipt(["global", "US", "KR", "FR"], [{"country": "global", **ok}, {"country": "US", **ok, "tracks": 150}, {"country": "KR", "error": "x", "tracks": 0, "history": False}], ["TW"])
+        s.assertEqual(R["charts_expected"], R["charts_saved"] + len(R["charts_failed"]) + len(R["charts_not_reached"])); s.assertEqual((R["charts_not_reached"], R["short_charts"], R["countries_no_longer_listed"]), (["FR"], {"US": 150}, ["TW"]))
+    def test_countries_that_vanish_are_named(s):
+        db.tables["shazam_charts"] = [{"country_code": c, "chart_position": 1, "captured_at": "2026-12-26T00:00:00+00:00"} for c in ("global", "US", "TW")]; real = F.Shazam; got = []
+        class Ctx:
+            async def __aenter__(x): return s.file(s.full())
+            async def __aexit__(x, *a): pass
+        keep, F.Shazam, F.write_receipt = F.write_receipt, Ctx, got.append
+        try: asyncio.run(F.run_full_fetch())
+        finally: F.Shazam, F.write_receipt = real, keep
+        s.assertEqual((got[0]["countries_no_longer_listed"], got[0]["charts_expected"], got[0]["charts_saved"]), (["TW"], 2, 2))
     def setUp(s): db.tables, db.fail, db.calls = {}, {}, 0
     def run_one(s, ids): f = Wire(ids); r = asyncio.run(F.fetch_country(s.shazam(f), "US")); s.assertEqual(f.calls, 1); return r
     def age(s, days):

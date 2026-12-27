@@ -20,7 +20,11 @@ jobs:
       - {name: Read every chart and save nothing, if: github.event_name == 'pull_request', run: python shazam_fetcher.py --look}
       - name: Collect every chart once
         if: github.event_name != 'pull_request'
-        env: {SUPABASE_URL: "${{ secrets.SUPABASE_URL }}", SUPABASE_SECRET_KEY: "${{ secrets.SUPABASE_SECRET_KEY }}"}
+        env: {SUPABASE_URL: "${{ secrets.SUPABASE_URL }}", SUPABASE_SECRET_KEY: "${{ secrets.SUPABASE_SECRET_KEY }}", RECEIPT: receipt.json}
         run: |
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then echo "::error::The two Supabase secrets are not set yet."; exit 1; fi
           python shazam_fetcher.py --once
+      - name: Keep the receipt
+        if: always() && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with: {name: receipt, path: receipt.json, if-no-files-found: warn, retention-days: 90}
