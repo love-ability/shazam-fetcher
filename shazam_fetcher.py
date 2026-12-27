@@ -14,6 +14,7 @@ Deploy to Railway or Render as a background worker (see README).
 
 import asyncio
 import os
+import sys
 import time
 import logging
 from datetime import datetime, timedelta, timezone
@@ -193,5 +194,13 @@ async def main():
         log.info("Shutting down")
 
 
+def verdict(results):
+    """For a once-a-day run: red when no chart came back, when more than one in four failed (chosen), or when any history was missed."""
+    failed = sum(bool(r["error"]) for r in results)
+    return 1 if not results or failed * 4 > len(results) or any(r["tracks"] and not r["history"] for r in results) else 0
+
+
 if __name__ == "__main__":
+    if "--once" in sys.argv:
+        sys.exit(verdict(asyncio.run(run_full_fetch())))
     asyncio.run(main())

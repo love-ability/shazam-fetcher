@@ -1,0 +1,23 @@
+name: shazam
+# Runs the collector once a day, in place of Railway.
+# Needs two secrets first: Settings > Secrets and variables > Actions > Secrets: SUPABASE_URL and SUPABASE_SECRET_KEY.
+on:
+  schedule: [{cron: "23 9 * * *"}]
+  workflow_dispatch: {}
+permissions: {contents: read}
+concurrency: {group: shazam, cancel-in-progress: false}
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - run: python test_shazam_fetcher.py
+      - name: Collect every chart once
+        env: {SUPABASE_URL: "${{ secrets.SUPABASE_URL }}", SUPABASE_SECRET_KEY: "${{ secrets.SUPABASE_SECRET_KEY }}"}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then echo "::error::The two Supabase secrets are not set yet."; exit 1; fi
+          python shazam_fetcher.py --once

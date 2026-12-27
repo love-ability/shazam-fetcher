@@ -68,5 +68,9 @@ class T(unittest.TestCase):
     def test_without_the_migration_the_page_still_works(s):
         db.fail = {F.HISTORY: 0}; r = s.run_one([1, 2]); s.assertFalse(r["history"]); s.assertEqual(r["tracks"], 2)
 
+    def test_once_a_day_run_goes_red_when_it_matters(s):
+        ok = {"error": None, "tracks": 200, "history": True}; bad = {"error": "x", "tracks": 0, "history": False}
+        s.assertEqual([F.verdict(r) for r in ([ok] * 68, [ok] * 60 + [bad] * 8, [ok] * 40 + [bad] * 28, [], [ok, {**ok, "history": False}])], [0, 0, 1, 1, 1])
+
 
 if __name__ == "__main__": unittest.main()
