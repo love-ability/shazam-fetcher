@@ -84,17 +84,7 @@ def read_chart(payload: str) -> list[ChartTrack]:
     return out
 
 
-_old = shazamio.api.parse_chart_csv
-def _cmp(p):
-    new = read_chart(p)
-    try: old = {t.rank: t for t in _old(p)}
-    except Exception: old = {}
-    for t in new:
-        o = old.get(t.rank)
-        if o and (o.artist, o.title) != (t.artist, t.title): print("DIFF", (o.artist, o.title), "->", (t.artist, t.title))
-        if '""' in t.title + t.artist: print("DOUBLED", t.artist, "|", t.title)
-    return new
-shazamio.api.parse_chart_csv = _cmp  # shazamio is pinned to 0.9.0; the tests go through it, so an upgrade that moves this fails there
+shazamio.api.parse_chart_csv = read_chart  # shazamio is pinned to 0.9.0; the tests go through it, so an upgrade that moves this fails there
 
 
 def extract_tracks(chart, country_code: str) -> list[dict]:
