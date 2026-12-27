@@ -1,4 +1,4 @@
-"""Runs without network or a database: python3 test_shazam_fetcher.py"""
+"""Runs without network or a database, through the real shazamio package with only its connection replaced: python3 test_shazam_fetcher.py"""
 import asyncio, os, sys, types, unittest
 os.environ.setdefault("SUPABASE_URL", "x"); os.environ.setdefault("SUPABASE_SECRET_KEY", "x")
 
@@ -33,21 +33,35 @@ class DB:
 
 
 db = DB()
-for name, attrs in {"shazamio": {"Shazam": object}, "supabase": {"create_client": lambda *a: db, "Client": object},
+for name, attrs in {"supabase": {"create_client": lambda *a: db, "Client": object},
                     "apscheduler": {}, "apscheduler.schedulers": {}, "apscheduler.schedulers.asyncio": {"AsyncIOScheduler": object}}.items():
     m = types.ModuleType(name); m.__dict__.update(attrs); sys.modules[name] = m
 import shazam_fetcher as F
 
 
-class Fake:
+import csv, io
+from shazamio import Shazam
+from shazamio.interfaces.client import HTTPClientInterface
+
+
+class Wire(HTTPClientInterface):
+    """Stands in for the internet: the country list and the chart file, in the layout shazamio 0.9.0 reads."""
     def __init__(s, ids): s.ids, s.calls = ids, 0
-    async def top_country_tracks(s, **k): s.calls += 1; return {"tracks": {"hits": [{"key": i, "title": f"t{i}", "subtitle": "a"} for i in s.ids]}}
-    top_world_tracks = top_country_tracks
+    async def request(s, method, url, **k): return {"countries": [{"id": "US", "urlName": "united-states", "cities": []}]}
+    async def request_text(s, url, **k):
+        s.calls += 1; f = io.StringIO(); w = csv.writer(f); w.writerow(["Rank", "Artist", "Title"])
+        for n, i in enumerate(s.ids): w.writerow([n + 1, "a, b", f"t{i}"])
+        return f.getvalue()
 
 
 class T(unittest.TestCase):
+    def shazam(s, wire):
+        z = Shazam(http_client=wire)
+        return z
+    def test_reads_what_the_real_package_returns(s):
+        s.run_one([7, 8]); s.assertEqual([(r["chart_position"], r["artist_name"], r["track_title"], r["country_code"]) for r in db.tables[F.HISTORY]], [(1, "a, b", "t7", "US"), (2, "a, b", "t8", "US")])
     def setUp(s): db.tables, db.fail, db.calls = {}, {}, 0
-    def run_one(s, ids): f = Fake(ids); r = asyncio.run(F.fetch_country(f, "US")); s.assertEqual(f.calls, 1); return r
+    def run_one(s, ids): f = Wire(ids); r = asyncio.run(F.fetch_country(s.shazam(f), "US")); s.assertEqual(f.calls, 1); return r
     def age(s, days):
         from datetime import datetime, timedelta
         for t in db.tables.values():
@@ -58,7 +72,7 @@ class T(unittest.TestCase):
     def test_viral_table_is_climbers_not_a_copy(s):
         s.assertIsNone(s.run_one([1, 2, 3, 4, 5])["climbers"]); s.assertNotIn("shazam_viral_charts", db.tables)
         s.age(1); s.run_one([5, 9, 1, 2, 3])
-        s.assertEqual([r["shazam_track_id"] for r in db.tables["shazam_viral_charts"]], ["5", "9"])
+        s.assertEqual([r["track_title"] for r in db.tables["shazam_viral_charts"]], ["t5", "t9"])
     def test_failed_write_keeps_the_previous_chart(s):
         s.run_one(range(1, 201)); s.age(1); old = [r["captured_at"] for r in db.tables["shazam_charts"]]
         db.calls, db.fail = 0, {"shazam_charts": 3}; r = s.run_one(range(300, 500))

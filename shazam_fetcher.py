@@ -30,10 +30,11 @@ log = logging.getLogger(__name__)
 # Supabase setup
 # ---------------------------------------------------------------------------
 
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_SECRET_KEY = os.environ["SUPABASE_SECRET_KEY"]
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "")
 
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
+LOOK = "--look" in sys.argv        # fetch two charts, print a few rows, save nothing
+supabase: Client = None if LOOK else create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 
 # ---------------------------------------------------------------------------
 # Shazam country codes (all available territories)
@@ -55,32 +56,11 @@ CHART_LIMIT = 200
 # Helpers
 # ---------------------------------------------------------------------------
 
-def extract_tracks(raw: dict, country_code: str, chart_type: str) -> list[dict]:
-    """Parse shazamio response into a flat list of track dicts."""
-    tracks, captured_at = [], datetime.now(timezone.utc).isoformat()  # one time for the whole chart
-    hits = (
-        raw.get("chart", {}).get("tracks", {}).get("hits", [])
-        or raw.get("tracks", {}).get("hits", [])
-        or []
-    )
-    for i, hit in enumerate(hits):
-        track = hit.get("track", hit)  # some responses wrap differently
-        shazam_id = track.get("key") or track.get("id") or None
-        title = track.get("title") or track.get("heading", {}).get("title") or "Unknown"
-        artist = (
-            track.get("subtitle")
-            or track.get("heading", {}).get("subtitle")
-            or track.get("artists", [{}])[0].get("alias", "Unknown")
-        )
-        tracks.append({
-            "track_title": title,
-            "artist_name": artist,
-            "shazam_track_id": str(shazam_id) if shazam_id else None,
-            "country_code": country_code,
-            "chart_position": i + 1,
-            "captured_at": captured_at,
-        })
-    return tracks
+def extract_tracks(chart, country_code: str) -> list[dict]:
+    """shazamio 0.9 gives a list of rows with a rank, an artist and a title. Shazam's chart file carries no song number."""
+    captured_at = datetime.now(timezone.utc).isoformat()  # one time for the whole chart
+    return [{"track_title": t.title, "artist_name": t.artist, "shazam_track_id": None, "country_code": country_code,
+             "chart_position": t.rank, "captured_at": captured_at} for t in chart]
 
 
 HISTORY = "shazam_chart_history"   # every capture is added here; nothing is ever deleted from it
@@ -111,13 +91,18 @@ def replace_latest(table: str, tracks: list[dict]) -> None:
     supabase.table(table).delete().eq("country_code", country).lt("captured_at", captured).execute()
 
 
+def song(t: dict) -> tuple:
+    """The same song on two days: same artist and same title."""
+    return (t["artist_name"].casefold().strip(), t["track_title"].casefold().strip())
+
+
 def climbers(now: list[dict], before: list[dict]) -> list[dict]:
     """Songs that moved up since the earlier capture, biggest move first. A song that was not on the earlier chart counts as coming from one place below it."""
-    was = {t["shazam_track_id"]: t["chart_position"] for t in before if t.get("shazam_track_id")}
+    was = {song(t): t["chart_position"] for t in before}
     if not was:
         return []
     below = max(was.values()) + 1
-    moved = [(was.get(t["shazam_track_id"], below) - t["chart_position"], t) for t in now if t.get("shazam_track_id")]
+    moved = [(was.get(song(t), below) - t["chart_position"], t) for t in now]
     moved = sorted((m for m in moved if m[0] > 0), key=lambda m: (-m[0], m[1]["chart_position"]))
     return [{**t, "chart_position": i + 1} for i, (_, t) in enumerate(moved)]
 
@@ -125,7 +110,7 @@ def climbers(now: list[dict], before: list[dict]) -> list[dict]:
 def earlier_capture(country_code: str, captured_at: str) -> list[dict]:
     now = datetime.fromisoformat(captured_at)
     newest, oldest = (now - timedelta(hours=h) for h in CLIMB_WINDOW_H)
-    q = lambda: supabase.table(HISTORY).select("shazam_track_id,chart_position,captured_at").eq("chart", "top").eq("country_code", country_code)
+    q = lambda: supabase.table(HISTORY).select("artist_name,track_title,chart_position,captured_at").eq("chart", "top").eq("country_code", country_code)
     last = q().lte("captured_at", newest.isoformat()).gte("captured_at", oldest.isoformat()).order("captured_at", desc=True).limit(1).execute().data
     return q().eq("captured_at", last[0]["captured_at"]).limit(CHART_LIMIT).execute().data if last else []
 
@@ -136,7 +121,7 @@ async def fetch_country(shazam: Shazam, country_code: str) -> dict:
     try:
         raw = await (shazam.top_world_tracks(limit=CHART_LIMIT) if country_code == "global"
                      else shazam.top_country_tracks(country_code=country_code, limit=CHART_LIMIT))
-        tracks = extract_tracks(raw, country_code, "top")
+        tracks = extract_tracks(raw, country_code)
         if not tracks:
             out["error"] = "no tracks returned; the previous chart was kept"
             return out
@@ -159,12 +144,13 @@ async def fetch_country(shazam: Shazam, country_code: str) -> dict:
 
 async def run_full_fetch():
     log.info(f"Starting Shazam fetch, {datetime.now(timezone.utc).isoformat()}")
-    shazam, results = Shazam(), []
-    for code in ["global", *COUNTRY_CODES]:
-        r = await fetch_country(shazam, code)
-        results.append(r)
-        (log.error if r["error"] else log.info)(f"  {code}: {r}")
-        await asyncio.sleep(0.5)  # rate limit buffer
+    results = []
+    async with Shazam() as shazam:
+        for code in ["global", *COUNTRY_CODES]:
+            r = await fetch_country(shazam, code)
+            results.append(r)
+            (log.error if r["error"] else log.info)(f"  {code}: {r}")
+            await asyncio.sleep(0.5)  # rate limit buffer
     failed = [r["country"] for r in results if r["error"]]
     no_history = [r["country"] for r in results if r["tracks"] and not r["history"]]
     log.info(f"Fetch complete: {sum(r['tracks'] for r in results)} tracks, {len(results) - len(failed)} of {len(results)} charts")
@@ -200,7 +186,21 @@ def verdict(results):
     return 1 if not results or failed * 4 > len(results) or any(r["tracks"] and not r["history"] for r in results) else 0
 
 
+async def look() -> int:
+    async with Shazam() as shazam:
+        for code in ("global", "US"):
+            chart = await (shazam.top_world_tracks(limit=CHART_LIMIT) if code == "global" else shazam.top_country_tracks(country_code=code, limit=CHART_LIMIT))
+            rows = extract_tracks(chart, code)
+            log.info(f"{code}: {len(rows)} songs, nothing saved. First: {[(t['chart_position'], t['artist_name'], t['track_title']) for t in rows[:3]]}")
+            if not rows:
+                return 1
+            await asyncio.sleep(1)
+    return 0
+
+
 if __name__ == "__main__":
+    if LOOK:
+        sys.exit(asyncio.run(look()))
     if "--once" in sys.argv:
         sys.exit(verdict(asyncio.run(run_full_fetch())))
     asyncio.run(main())
