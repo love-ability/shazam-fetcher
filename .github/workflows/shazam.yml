@@ -24,3 +24,6 @@ jobs:
         run: |
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then echo "::error::The two Supabase secrets are not set yet."; exit 1; fi
           python shazam_fetcher.py --once
+      - name: Show lines that do not split into three
+        if: github.event_name == 'pull_request'
+        run: python odd.py
