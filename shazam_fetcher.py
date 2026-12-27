@@ -1,7 +1,9 @@
 """
 AiR — Shazam Chart Fetcher
-Fetches top 200 + viral Shazam charts for global and all countries.
-Saves to Supabase. Runs every 24 hours.
+Fetches the top 200 Shazam chart, global and by country. Saves to Supabase. Runs every 24 hours.
+Every capture is kept in shazam_chart_history. shazam_charts holds the latest only.
+shazam_viral_charts used to be a second copy of the top chart. It now holds climbers worked out from the history.
+The charts come through shazamio, an unofficial client; Shazam has not given permission for this route.
 
 Setup:
   pip install -r requirements.txt
@@ -14,7 +16,7 @@ import asyncio
 import os
 import time
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from shazamio import Shazam
 from supabase import create_client, Client
@@ -54,7 +56,7 @@ CHART_LIMIT = 200
 
 def extract_tracks(raw: dict, country_code: str, chart_type: str) -> list[dict]:
     """Parse shazamio response into a flat list of track dicts."""
-    tracks = []
+    tracks, captured_at = [], datetime.now(timezone.utc).isoformat()  # one time for the whole chart
     hits = (
         raw.get("chart", {}).get("tracks", {}).get("hits", [])
         or raw.get("tracks", {}).get("hits", [])
@@ -75,75 +77,79 @@ def extract_tracks(raw: dict, country_code: str, chart_type: str) -> list[dict]:
             "shazam_track_id": str(shazam_id) if shazam_id else None,
             "country_code": country_code,
             "chart_position": i + 1,
-            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "captured_at": captured_at,
         })
     return tracks
 
 
-async def fetch_and_save_chart(
-    shazam: Shazam,
-    country_code: str,
-    table: str,
-    is_global: bool = False,
-) -> int:
-    """Fetch one chart (top or viral) and upsert into Supabase. Returns track count."""
+HISTORY = "shazam_chart_history"   # every capture is added here; nothing is ever deleted from it
+CLIMB_WINDOW_H = (20, 72)          # compare with the newest capture this many hours old (chosen)
+
+
+def save_history(tracks: list[dict], chart: str) -> bool:
+    """Add this capture to the history first. If that fails, the page's tables are still refreshed and the log says history was missed."""
     try:
-        if is_global:
-            raw = await shazam.top_world_tracks(limit=CHART_LIMIT)
-        else:
-            raw = await shazam.top_country_tracks(country_code=country_code, limit=CHART_LIMIT)
-
-        tracks = extract_tracks(raw, country_code, table)
-        if not tracks:
-            log.warning(f"No tracks returned for {country_code} ({table})")
-            return 0
-
-        # Delete old entries for this country/chart combo before inserting fresh ones
-        supabase.table(table).delete().eq("country_code", country_code).execute()
-
-        # Insert in batches of 100
-        for i in range(0, len(tracks), 100):
-            batch = tracks[i : i + 100]
-            supabase.table(table).insert(batch).execute()
-
-        log.info(f"  ✓ {table} [{country_code}] — {len(tracks)} tracks saved")
-        return len(tracks)
-
+        rows = [{**t, "chart": chart} for t in tracks]
+        for i in range(0, len(rows), 100):
+            supabase.table(HISTORY).upsert(rows[i : i + 100], on_conflict="chart,country_code,captured_at,chart_position", ignore_duplicates=True).execute()
+        return True
     except Exception as e:
-        log.error(f"  ✗ {table} [{country_code}] — {e}")
-        return 0
+        log.error(f"  HISTORY NOT SAVED for {chart} [{tracks[0]['country_code']}]. Has 1_backup_and_add_history.sql been run? {e}")
+        return False
 
 
-async def fetch_viral_chart(
-    shazam: Shazam,
-    country_code: str,
-) -> int:
-    """Fetch viral chart (top growing tracks) for a country."""
+def replace_latest(table: str, tracks: list[dict]) -> None:
+    """Put the new rows in first, then remove the older ones. A failure part way leaves the previous chart in place."""
+    country, captured = tracks[0]["country_code"], tracks[0]["captured_at"]
     try:
-        # Shazamio viral: uses the 'rising' chart endpoint
-        if country_code == "global":
-            raw = await shazam.top_world_tracks(limit=CHART_LIMIT)
-        else:
-            # Use top_country_tracks with genre filter for rising tracks
-            # shazamio doesn't expose viral directly, so we use top charts as proxy
-            # The script structure is correct — swap in the real viral endpoint
-            # when shazamio exposes it (see shazamio GitHub for updates)
-            raw = await shazam.top_country_tracks(country_code=country_code, limit=CHART_LIMIT)
-
-        tracks = extract_tracks(raw, country_code, "viral")
-        if not tracks:
-            return 0
-
-        supabase.table("shazam_viral_charts").delete().eq("country_code", country_code).execute()
         for i in range(0, len(tracks), 100):
-            supabase.table("shazam_viral_charts").insert(tracks[i : i + 100]).execute()
+            supabase.table(table).insert(tracks[i : i + 100]).execute()
+    except Exception:
+        supabase.table(table).delete().eq("country_code", country).eq("captured_at", captured).execute()
+        raise
+    supabase.table(table).delete().eq("country_code", country).lt("captured_at", captured).execute()
 
-        log.info(f"  ✓ shazam_viral_charts [{country_code}] — {len(tracks)} tracks saved")
-        return len(tracks)
 
+def climbers(now: list[dict], before: list[dict]) -> list[dict]:
+    """Songs that moved up since the earlier capture, biggest move first. A song that was not on the earlier chart counts as coming from one place below it."""
+    was = {t["shazam_track_id"]: t["chart_position"] for t in before if t.get("shazam_track_id")}
+    if not was:
+        return []
+    below = max(was.values()) + 1
+    moved = [(was.get(t["shazam_track_id"], below) - t["chart_position"], t) for t in now if t.get("shazam_track_id")]
+    moved = sorted((m for m in moved if m[0] > 0), key=lambda m: (-m[0], m[1]["chart_position"]))
+    return [{**t, "chart_position": i + 1} for i, (_, t) in enumerate(moved)]
+
+
+def earlier_capture(country_code: str, captured_at: str) -> list[dict]:
+    now = datetime.fromisoformat(captured_at)
+    newest, oldest = (now - timedelta(hours=h) for h in CLIMB_WINDOW_H)
+    q = lambda: supabase.table(HISTORY).select("shazam_track_id,chart_position,captured_at").eq("chart", "top").eq("country_code", country_code)
+    last = q().lte("captured_at", newest.isoformat()).gte("captured_at", oldest.isoformat()).order("captured_at", desc=True).limit(1).execute().data
+    return q().eq("captured_at", last[0]["captured_at"]).limit(CHART_LIMIT).execute().data if last else []
+
+
+async def fetch_country(shazam: Shazam, country_code: str) -> dict:
+    """One chart, fetched once: history, then the top table, then the climbers table. Never raises; says what happened."""
+    out = {"country": country_code, "tracks": 0, "history": False, "climbers": None, "error": None}
+    try:
+        raw = await (shazam.top_world_tracks(limit=CHART_LIMIT) if country_code == "global"
+                     else shazam.top_country_tracks(country_code=country_code, limit=CHART_LIMIT))
+        tracks = extract_tracks(raw, country_code, "top")
+        if not tracks:
+            out["error"] = "no tracks returned; the previous chart was kept"
+            return out
+        out["history"] = save_history(tracks, "top")
+        replace_latest("shazam_charts", tracks)
+        out["tracks"] = len(tracks)
+        if out["history"]:
+            up = climbers(tracks, earlier_capture(country_code, tracks[0]["captured_at"]))
+            if up:
+                replace_latest("shazam_viral_charts", up)
+                out["climbers"] = len(up)
     except Exception as e:
-        log.error(f"  ✗ shazam_viral_charts [{country_code}] — {e}")
-        return 0
+        out["error"] = str(e)[:300]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -151,40 +157,21 @@ async def fetch_viral_chart(
 # ---------------------------------------------------------------------------
 
 async def run_full_fetch():
-    log.info("=" * 60)
-    log.info(f"Starting Shazam fetch — {datetime.now(timezone.utc).isoformat()}")
-    log.info("=" * 60)
-
-    shazam = Shazam()
-    total_saved = 0
-
-    # 1. Global top 200
-    log.info("[1/3] Fetching global top 200...")
-    n = await fetch_and_save_chart(shazam, "global", "shazam_charts", is_global=True)
-    total_saved += n
-    await asyncio.sleep(0.5)
-
-    # 2. All country top 200 charts
-    log.info(f"[2/3] Fetching top 200 for {len(COUNTRY_CODES)} countries...")
-    for code in COUNTRY_CODES:
-        n = await fetch_and_save_chart(shazam, code, "shazam_charts")
-        total_saved += n
+    log.info(f"Starting Shazam fetch, {datetime.now(timezone.utc).isoformat()}")
+    shazam, results = Shazam(), []
+    for code in ["global", *COUNTRY_CODES]:
+        r = await fetch_country(shazam, code)
+        results.append(r)
+        (log.error if r["error"] else log.info)(f"  {code}: {r}")
         await asyncio.sleep(0.5)  # rate limit buffer
-
-    # 3. Viral charts (global + all countries)
-    log.info(f"[3/3] Fetching viral charts for global + {len(COUNTRY_CODES)} countries...")
-    n = await fetch_viral_chart(shazam, "global")
-    total_saved += n
-    await asyncio.sleep(0.5)
-
-    for code in COUNTRY_CODES:
-        n = await fetch_viral_chart(shazam, code)
-        total_saved += n
-        await asyncio.sleep(0.5)
-
-    log.info("=" * 60)
-    log.info(f"Fetch complete — {total_saved} total tracks saved")
-    log.info("=" * 60)
+    failed = [r["country"] for r in results if r["error"]]
+    no_history = [r["country"] for r in results if r["tracks"] and not r["history"]]
+    log.info(f"Fetch complete: {sum(r['tracks'] for r in results)} tracks, {len(results) - len(failed)} of {len(results)} charts")
+    if failed:
+        log.error(f"FAILED CHARTS: {failed}")
+    if no_history:
+        log.error(f"HISTORY MISSED FOR: {no_history}")
+    return results
 
 
 async def main():
