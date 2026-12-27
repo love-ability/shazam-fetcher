@@ -4,7 +4,7 @@ name: shazam
 on:
   schedule: [{cron: "23 9 * * *"}]
   workflow_dispatch: {}
-  pull_request: {}      # a proposed change only looks: two charts, nothing saved, no keys used
+  pull_request: {}      # a proposed change only looks: the charts are read, nothing saved, no keys used
 permissions: {contents: read}
 concurrency: {group: shazam, cancel-in-progress: false}
 jobs:
@@ -17,13 +17,10 @@ jobs:
         with: {python-version: "3.12"}
       - run: pip install -r requirements.txt
       - run: python test_shazam_fetcher.py
-      - {name: Look at two charts and save nothing, if: github.event_name == 'pull_request', run: python shazam_fetcher.py --look}
+      - {name: Read every chart and save nothing, if: github.event_name == 'pull_request', run: python shazam_fetcher.py --look}
       - name: Collect every chart once
         if: github.event_name != 'pull_request'
         env: {SUPABASE_URL: "${{ secrets.SUPABASE_URL }}", SUPABASE_SECRET_KEY: "${{ secrets.SUPABASE_SECRET_KEY }}"}
         run: |
           if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_SECRET_KEY" ]; then echo "::error::The two Supabase secrets are not set yet."; exit 1; fi
           python shazam_fetcher.py --once
-      - name: Show lines that do not split into three
-        if: github.event_name == 'pull_request'
-        run: python odd.py

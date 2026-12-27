@@ -14,12 +14,15 @@ Deploy to Railway or Render as a background worker (see README).
 
 import asyncio
 import os
+import re
 import sys
 import time
 import logging
 from datetime import datetime, timedelta, timezone
 
+import shazamio.api
 from shazamio import Shazam
+from shazamio.schemas.charts import ChartTrack
 from supabase import create_client, Client
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
@@ -33,7 +36,7 @@ log = logging.getLogger(__name__)
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
 SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "")
 
-LOOK = "--look" in sys.argv        # fetch two charts, print a few rows, save nothing
+LOOK = "--look" in sys.argv        # read every chart, print what is odd, save nothing
 supabase: Client = None if LOOK else create_client(SUPABASE_URL, SUPABASE_SECRET_KEY)
 
 # ---------------------------------------------------------------------------
@@ -55,6 +58,44 @@ CHART_LIMIT = 200
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+LINE = re.compile(r'(\d+),"(.*)","(.*)"')
+MAX_UNREADABLE = 5                 # more unreadable lines than this and the chart is refused (chosen)
+
+
+def read_chart(payload: str) -> list[ChartTrack]:
+    """Shazam leaves quotation marks inside a name unescaped: 149,"DONGHYEON","Don't Be Afraid (From "GIFT, Pt. 3")".
+    A standard CSV reader drops or moves those marks, or splits the title at its comma. Every name is wrapped in quotes,
+    so each line is read by its outer ones. A line that is still unclear is left out and logged; it does not cost the chart."""
+    lines = payload.lstrip("\ufeff").splitlines()
+    if "Rank,Artist,Title" not in lines:
+        raise ValueError("the chart file has no Rank,Artist,Title line")
+    out, odd = [], []
+    for line in filter(str.strip, lines[lines.index("Rank,Artist,Title") + 1 :]):
+        m = LINE.fullmatch(line.strip())
+        if m and line.count('","') == 1:
+            out.append(ChartTrack(rank=int(m[1]), artist=m[2], title=m[3]))
+        else:
+            odd.append(line)
+    if odd:
+        log.error(f"  LINES NOT READ: {len(odd)}: {odd[:3]}")
+    if len(odd) > MAX_UNREADABLE:
+        raise ValueError(f"{len(odd)} lines of the chart file could not be read")
+    return out
+
+
+_old = shazamio.api.parse_chart_csv
+def _cmp(p):
+    new = read_chart(p)
+    try: old = {t.rank: t for t in _old(p)}
+    except Exception: old = {}
+    for t in new:
+        o = old.get(t.rank)
+        if o and (o.artist, o.title) != (t.artist, t.title): print("DIFF", (o.artist, o.title), "->", (t.artist, t.title))
+        if '""' in t.title + t.artist: print("DOUBLED", t.artist, "|", t.title)
+    return new
+shazamio.api.parse_chart_csv = _cmp  # shazamio is pinned to 0.9.0; the tests go through it, so an upgrade that moves this fails there
+
 
 def extract_tracks(chart, country_code: str) -> list[dict]:
     """shazamio 0.9 gives a list of rows with a rank, an artist and a title. Shazam's chart file carries no song number."""
@@ -200,14 +241,19 @@ async def look() -> int:
     async with Shazam() as shazam:
         now = await published(shazam)
         log.info(f"countries published: {len(now)}. New to us: {sorted(set(now) - set(COUNTRY_CODES))}. Not published: {sorted(set(COUNTRY_CODES) - set(now))}")
-        for code in ("global", "US"):
-            chart = await (shazam.top_world_tracks(limit=CHART_LIMIT) if code == "global" else shazam.top_country_tracks(country_code=code, limit=CHART_LIMIT))
-            rows = extract_tracks(chart, code)
-            log.info(f"{code}: {len(rows)} songs, nothing saved. First: {[(t['chart_position'], t['artist_name'], t['track_title']) for t in rows[:3]]}")
-            if not rows:
-                return 1
-            await asyncio.sleep(1)
-    return 0
+        failed = 0
+        for code in ["global", *now]:
+            try:
+                rows = extract_tracks(await (shazam.top_world_tracks(limit=CHART_LIMIT) if code == "global"
+                                             else shazam.top_country_tracks(country_code=code, limit=CHART_LIMIT)), code)
+            except Exception as e:
+                rows = []
+                log.error(f"{code}: {e}")
+            failed += not rows
+            log.info(f"{code}: {len(rows)} songs, nothing saved. First: {[(t['chart_position'], t['artist_name'], t['track_title']) for t in rows[:1]]}")
+            await asyncio.sleep(0.5)
+    log.info(f"charts that could not be read: {failed}")
+    return int(failed > 0)
 
 
 if __name__ == "__main__":

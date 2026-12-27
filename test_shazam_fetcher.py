@@ -39,7 +39,7 @@ for name, attrs in {"supabase": {"create_client": lambda *a: db, "Client": objec
 import shazam_fetcher as F
 
 
-import csv, io
+import io
 from shazamio import Shazam
 from shazamio.interfaces.client import HTTPClientInterface
 
@@ -49,8 +49,8 @@ class Wire(HTTPClientInterface):
     def __init__(s, ids): s.ids, s.calls = ids, 0
     async def request(s, method, url, **k): return {"countries": [{"id": "US", "urlName": "united-states", "cities": []}]}
     async def request_text(s, url, **k):
-        s.calls += 1; f = io.StringIO(); w = csv.writer(f); w.writerow(["Rank", "Artist", "Title"])
-        for n, i in enumerate(s.ids): w.writerow([n + 1, "a, b", f"t{i}"])
+        s.calls += 1; f = io.StringIO(); f.write("Rank,Artist,Title\n")
+        for n, i in enumerate(s.ids): f.write(f'{n + 1},"a, b","t{i}"\n')
         return f.getvalue()
 
 
@@ -62,6 +62,15 @@ class T(unittest.TestCase):
         s.run_one([7, 8]); s.assertEqual([(r["chart_position"], r["artist_name"], r["track_title"], r["country_code"]) for r in db.tables[F.HISTORY]], [(1, "a, b", "t7", "US"), (2, "a, b", "t8", "US")])
     def test_countries_come_from_shazam_with_a_fallback(s):
         s.assertEqual(asyncio.run(F.published(s.shazam(Wire([])))), ["US"]); s.assertEqual(asyncio.run(F.published(object())), F.COUNTRY_CODES)
+    def test_quotation_marks_inside_a_name(s):
+        head = '\ufeff\n"Sunday, 27 December 2026 [performance over the past 7 days]"\nRank,Artist,Title\n'
+        class Odd(Wire):
+            async def request_text(w, url, **k): w.calls += 1; return head + "\n".join(w.ids) + "\n"
+        kr = ['148,"KISS OF LIFE","Greedy"', '149,"DONGHYEON","Don’t Be Afraid (From "GIFT, Pt. 3")"', '150,"The "Q" Band","Say "Hi""']
+        r = asyncio.run(F.fetch_country(s.shazam(Odd(kr + ['151,"a","b","c"'])), "US")); s.assertIsNone(r["error"])
+        s.assertEqual([(t["chart_position"], t["artist_name"], t["track_title"]) for t in db.tables[F.HISTORY]],
+                      [(148, "KISS OF LIFE", "Greedy"), (149, "DONGHYEON", "Don’t Be Afraid (From \"GIFT, Pt. 3\")"), (150, 'The "Q" Band', 'Say "Hi"')])
+        n = len(db.tables[F.HISTORY]); s.assertTrue(asyncio.run(F.fetch_country(s.shazam(Odd(["nonsense"] * 6)), "US"))["error"]); s.assertEqual(len(db.tables[F.HISTORY]), n)
     def setUp(s): db.tables, db.fail, db.calls = {}, {}, 0
     def run_one(s, ids): f = Wire(ids); r = asyncio.run(F.fetch_country(s.shazam(f), "US")); s.assertEqual(f.calls, 1); return r
     def age(s, days):
