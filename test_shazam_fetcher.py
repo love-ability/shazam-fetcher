@@ -60,6 +60,8 @@ class T(unittest.TestCase):
         return z
     def test_reads_what_the_real_package_returns(s):
         s.run_one([7, 8]); s.assertEqual([(r["chart_position"], r["artist_name"], r["track_title"], r["country_code"]) for r in db.tables[F.HISTORY]], [(1, "a, b", "t7", "US"), (2, "a, b", "t8", "US")])
+    def test_countries_come_from_shazam_with_a_fallback(s):
+        s.assertEqual(asyncio.run(F.published(s.shazam(Wire([])))), ["US"]); s.assertEqual(asyncio.run(F.published(object())), F.COUNTRY_CODES)
     def setUp(s): db.tables, db.fail, db.calls = {}, {}, 0
     def run_one(s, ids): f = Wire(ids); r = asyncio.run(F.fetch_country(s.shazam(f), "US")); s.assertEqual(f.calls, 1); return r
     def age(s, days):

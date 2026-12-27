@@ -146,7 +146,7 @@ async def run_full_fetch():
     log.info(f"Starting Shazam fetch, {datetime.now(timezone.utc).isoformat()}")
     results = []
     async with Shazam() as shazam:
-        for code in ["global", *COUNTRY_CODES]:
+        for code in ["global", *await published(shazam)]:
             r = await fetch_country(shazam, code)
             results.append(r)
             (log.error if r["error"] else log.info)(f"  {code}: {r}")
@@ -186,8 +186,20 @@ def verdict(results):
     return 1 if not results or failed * 4 > len(results) or any(r["tracks"] and not r["history"] for r in results) else 0
 
 
+async def published(shazam) -> list[str]:
+    """The countries Shazam publishes a chart for today, from its own list. Falls back to the list above."""
+    try:
+        codes = [c["id"] for c in await shazam.geo_service._countries(proxy=None)]
+        return codes or COUNTRY_CODES
+    except Exception as e:
+        log.error(f"Shazam's country list did not load, using the built-in one: {e}")
+        return COUNTRY_CODES
+
+
 async def look() -> int:
     async with Shazam() as shazam:
+        now = await published(shazam)
+        log.info(f"countries published: {len(now)}. New to us: {sorted(set(now) - set(COUNTRY_CODES))}. Not published: {sorted(set(COUNTRY_CODES) - set(now))}")
         for code in ("global", "US"):
             chart = await (shazam.top_world_tracks(limit=CHART_LIMIT) if code == "global" else shazam.top_country_tracks(country_code=code, limit=CHART_LIMIT))
             rows = extract_tracks(chart, code)
